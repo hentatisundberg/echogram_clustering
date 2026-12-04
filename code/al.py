@@ -99,9 +99,24 @@ def cmd_select(args):
             if not path.exists():
                 raise SystemExit(f"Pool folder not found: {d}")
             pool_dirs.append(path)
+    bottom_lines_dir = None
+    if args.bottom_lines:
+        path = Path(args.bottom_lines).expanduser()
+        path = path.resolve() if path.exists() else resolve_path(args.bottom_lines)
+        if not path.is_dir():
+            raise SystemExit(f"Bottom-line folder not found: {args.bottom_lines}")
+        bottom_lines_dir = path
+    if args.strategy == "bottom-jump" and bottom_lines_dir is None:
+        raise SystemExit("--bottom-lines is required for --strategy bottom-jump")
+    if args.strategy == "bottom-jump":
+        image_dir = bottom_lines_dir.parent / "images" / "raw_clean"
+        if not image_dir.is_dir():
+            raise SystemExit(f"Matching raw-clean image folder not found: {image_dir}")
     rows = select_images(
         ws, model, args.n, args.strategy, args.sample, args.device, args.seed, args.random_fraction,
         pool_dirs=pool_dirs,
+        bottom_lines_dir=bottom_lines_dir,
+        bottom_jump_threshold=args.bottom_jump_threshold,
     )
     print(f"\nQueued {len(rows)} images for annotation:")
     for r in rows:
@@ -194,13 +209,18 @@ def main():
 
     s = sub.add_parser("select", help="Score the pool and queue images for annotation")
     s.add_argument("--n", type=int, default=20, help="Number of images to queue")
-    s.add_argument("--strategy", choices=["uncertainty", "mixed", "random"], default="mixed",
-                   help="mixed = mostly most-uncertain + some random (default)")
+    s.add_argument("--strategy", choices=["uncertainty", "mixed", "random", "bottom-jump"], default="mixed",
+                   help="mixed = mostly uncertain + random; bottom-jump ranks abrupt bottom-line changes")
     s.add_argument("--random-fraction", type=float, default=0.25, help="Random share for --strategy mixed")
-    s.add_argument("--sample", type=int, default=None, help="Only score a random subset of the pool")
+    s.add_argument("--bottom-lines", metavar="DIR",
+                   help="Folder containing per-raw-file *_bottom.csv files (required for bottom-jump)")
+    s.add_argument("--bottom-jump-threshold", type=float, default=5.0,
+                   help="Minimum adjacent bottom_range_m change in metres (default: 5)")
+    s.add_argument("--sample", type=int, default=None,
+                   help="Only score a random subset of the pool; ignored by bottom-jump")
     s.add_argument("--pool", nargs="+", metavar="DIR",
                    help="Folder(s) to select from this time, instead of the workspace pool "
-                        "(see `al.py pool`). Subfolders are searched too.")
+                        "(see `al.py pool`). Subfolders are searched too; ignored by bottom-jump.")
     s.add_argument("--model", help="Override the workspace's current model")
     s.add_argument("--device", default="auto")
     s.add_argument("--seed", type=int, default=0)

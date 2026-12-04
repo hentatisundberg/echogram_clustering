@@ -25,6 +25,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
+import math
 import os
 import random
 import shutil
@@ -338,6 +339,78 @@ def find_image_with_stem(directory: Path, stem: str) -> Path | None:
     return None
 
 
+def bottom_image_path(bottom_line_file: Path, images_dir: Path) -> Path:
+    stem = bottom_line_file.stem
+    if not stem.endswith("_bottom"):
+        raise ValueError(f"bottom-line filename must end in '_bottom': {bottom_line_file}")
+    stem = stem[: -len("_bottom")]
+    return images_dir / f"{stem}_raw_clean.png"
+
+
+def bottom_line_jump_score(path: Path) -> float:
+    """Return the largest adjacent change in `bottom_range_m` from a CSV/TSV."""
+    with path.open(newline="", encoding="utf-8-sig") as f:
+        header = f.readline()
+        if not header:
+            raise ValueError("empty bottom-line file")
+        delimiter = "\t" if "\t" in header else ","
+        f.seek(0)
+        reader = csv.DictReader(f, delimiter=delimiter)
+        columns = {name.strip(): name for name in (reader.fieldnames or [])}
+        if "bottom_range_m" not in columns:
+            raise ValueError("missing 'bottom_range_m' column")
+
+        ranges = []
+        for row in reader:
+            if not any(str(value).strip() for value in row.values() if value is not None):
+                continue
+            raw_value = row.get(columns["bottom_range_m"])
+            if raw_value is None or not raw_value.strip():
+                ranges.append(100.0)
+                continue
+            try:
+                value = float(raw_value)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"invalid bottom_range_m value: {raw_value!r}") from exc
+            if math.isnan(value):
+                ranges.append(100.0)
+                continue
+            if not math.isfinite(value):
+                raise ValueError(f"non-finite bottom_range_m value: {raw_value!r}")
+            ranges.append(value)
+
+    if len(ranges) < 2:
+        raise ValueError("need at least two bottom_range_m samples")
+    return max(abs(current - previous) for previous, current in zip(ranges, ranges[1:]))
+
+
+def score_bottom_jump_candidates(
+    bottom_lines_dir: Path, images_dir: Path, minimum_jump: float
+) -> list[tuple[Path, float]]:
+    """Scan bottom-line CSVs and score matching raw-clean images above the threshold."""
+    if minimum_jump < 0 or not math.isfinite(minimum_jump):
+        raise ValueError("bottom-jump threshold must be a finite non-negative number")
+    if not bottom_lines_dir.is_dir():
+        raise FileNotFoundError(f"Bottom-line folder not found: {bottom_lines_dir}")
+    if not images_dir.is_dir():
+        raise FileNotFoundError(f"Bottom image folder not found: {images_dir}")
+
+    scored = []
+    for line_path in sorted(bottom_lines_dir.glob("*_bottom.csv")):
+        image_path = bottom_image_path(line_path, images_dir)
+        if not image_path.is_file():
+            print(f"Skipping {line_path}: matching image not found: {image_path}")
+            continue
+        try:
+            score = bottom_line_jump_score(line_path)
+        except (OSError, UnicodeError, ValueError, csv.Error) as exc:
+            print(f"Skipping invalid bottom-line file {line_path}: {exc}")
+            continue
+        if score >= minimum_jump:
+            scored.append((image_path, score))
+    return sorted(scored, key=lambda item: item[1], reverse=True)
+
+
 def read_rgb(path: Path) -> np.ndarray:
     """Read any supported image as an RGB uint8 array (drops alpha)."""
     from PIL import Image
@@ -535,6 +608,8 @@ def select_images(
     seed: int = 0,
     random_fraction: float = 0.25,
     pool_dirs: list[Path] | None = None,
+    bottom_lines_dir: Path | None = None,
+    bottom_jump_threshold: float = 5.0,
 ) -> list[dict]:
     """Score unlabelled pool images and add the N most informative to the queue.
 
@@ -546,62 +621,86 @@ def select_images(
     queued_sources = {resolve_path(r["source"]).resolve() for r in queue}
     queued_stems = {r["stem"] for r in queue}
 
-    if pool_dirs is None:
-        pool_dirs = [Path(d) for d in ws.config["pool"]]
-    print("Pool: " + ", ".join(str(rel_to_project(d)) for d in pool_dirs))
-    pool = [
-        p
-        for p in find_images(pool_dirs)
-        if p.resolve() not in queued_sources and p.stem not in labeled
-    ]
-    print(f"Unlabelled pool images: {len(pool)}")
-    if not pool:
-        return []
-    if sample and len(pool) > sample:
-        pool = rng.sample(pool, sample)
-        print(f"Scoring a random sample of {len(pool)}")
-
-    if strategy == "random":
-        candidates = rng.sample(pool, min(n, len(pool)))
-        to_score = candidates
-    else:
-        to_score = pool
-
-    predictor = Predictor(model_path, ws.config.get("imgsz", 1024), device)
-    if predictor.names != ws.classes:
-        print(f"WARNING: model classes {predictor.names} != workspace classes {ws.classes}")
-
-    from tqdm import tqdm
-
-    # Keep only scalar scores here; large pools would not fit in memory otherwise.
-    scored = []
-    for path in tqdm(to_score, desc="Scoring pool"):
-        try:
-            pred = predictor(read_rgb(path))
-        except Exception as e:  # noqa: BLE001
-            print(f"Skipping {path}: {e}")
-            continue
-        pred.class_map = pred.conf_map = None
-        scored.append((path, pred))
-
-    if strategy == "uncertainty":
-        scored.sort(key=lambda t: t[1].score, reverse=True)
+    predictor = None
+    if strategy == "bottom-jump":
+        if bottom_lines_dir is None:
+            raise ValueError("bottom_lines_dir is required for the bottom-jump strategy")
+        bottom_lines_dir = resolve_path(bottom_lines_dir)
+        bottom_images_dir = bottom_lines_dir.parent / "images" / "raw_clean"
+        pool_dirs = [bottom_images_dir]
+        print(f"Scanning bottom-line files: {bottom_lines_dir}")
+        scored = score_bottom_jump_candidates(
+            bottom_lines_dir, bottom_images_dir, bottom_jump_threshold
+        )
+        scored = [
+            (path, score)
+            for path, score in scored
+            if path.resolve() not in queued_sources and path.stem not in labeled
+        ]
+        pool = [path for path, _ in scored]
+        print(f"Images with bottom jumps above threshold: {len(scored)}")
         chosen = scored[:n]
-    elif strategy == "mixed":
-        # Mostly the most uncertain, plus some random images to avoid
-        # only ever looking at hard edge cases.
-        scored.sort(key=lambda t: t[1].score, reverse=True)
-        n_rand = int(round(n * random_fraction))
-        chosen = scored[: n - n_rand]
-        rest = scored[n - n_rand :]
-        chosen += rng.sample(rest, min(n_rand, len(rest)))
     else:
-        chosen = scored
+        if pool_dirs is None:
+            pool_dirs = [Path(d) for d in ws.config["pool"]]
+        print("Pool: " + ", ".join(str(rel_to_project(d)) for d in pool_dirs))
+        pool = [
+            p
+            for p in find_images(pool_dirs)
+            if p.resolve() not in queued_sources and p.stem not in labeled
+        ]
+        print(f"Unlabelled pool images: {len(pool)}")
+        if not pool:
+            return []
+        if sample and len(pool) > sample:
+            pool = rng.sample(pool, sample)
+            print(f"Scoring a random sample of {len(pool)}")
+
+        if strategy == "random":
+            candidates = rng.sample(pool, min(n, len(pool)))
+            to_score = candidates
+        else:
+            to_score = pool
+
+        predictor = Predictor(model_path, ws.config.get("imgsz", 1024), device)
+        if predictor.names != ws.classes:
+            print(f"WARNING: model classes {predictor.names} != workspace classes {ws.classes}")
+
+        from tqdm import tqdm
+
+        # Keep only scalar scores here; large pools would not fit in memory otherwise.
+        scored = []
+        for path in tqdm(to_score, desc="Scoring pool"):
+            try:
+                pred = predictor(read_rgb(path))
+            except Exception as e:  # noqa: BLE001
+                print(f"Skipping {path}: {e}")
+                continue
+            scored.append((path, pred.score, pred.mean_conf, pred.low_conf_frac))
+
+        if strategy == "uncertainty":
+            scored.sort(key=lambda t: t[1], reverse=True)
+            chosen = scored[:n]
+        elif strategy == "mixed":
+            # Mostly the most uncertain, plus some random images to avoid
+            # only ever looking at hard edge cases.
+            scored.sort(key=lambda t: t[1], reverse=True)
+            n_rand = int(round(n * random_fraction))
+            chosen = scored[: n - n_rand]
+            rest = scored[n - n_rand :]
+            chosen += rng.sample(rest, min(n_rand, len(rest)))
+        else:
+            chosen = scored
 
     rnd = int(ws.config.get("round", 0))
     new_rows = []
     taken = labeled | queued_stems
-    for path, _ in chosen:
+    if chosen and predictor is None:
+        predictor = Predictor(model_path, ws.config.get("imgsz", 1024), device)
+        if predictor.names != ws.classes:
+            print(f"WARNING: model classes {predictor.names} != workspace classes {ws.classes}")
+
+    for path, selection_score, *_ in chosen:
         rgb = read_rgb(path)
         pred = predictor(rgb)
         stem = unique_stem(path, taken)
@@ -617,7 +716,7 @@ def select_images(
                 "stem": stem,
                 "source": str(rel_to_project(path)),
                 "round": rnd,
-                "score": f"{pred.score:.5f}",
+                "score": f"{selection_score:.5f}",
                 "mean_conf": f"{pred.mean_conf:.4f}",
                 "low_conf_frac": f"{pred.low_conf_frac:.4f}",
                 "status": "todo",
@@ -633,9 +732,13 @@ def select_images(
         model=str(rel_to_project(model_path)),
         strategy=strategy,
         pool=[str(rel_to_project(d)) for d in pool_dirs],
+        bottom_lines=str(rel_to_project(bottom_lines_dir)) if bottom_lines_dir else None,
+        bottom_jump_threshold=bottom_jump_threshold if strategy == "bottom-jump" else None,
         n_scored=len(scored),
         n_queued=len(new_rows),
-        pool_remaining=len(pool) - len(new_rows) if not sample else None,
+        pool_remaining=len(pool) - len(new_rows)
+        if strategy == "bottom-jump" or not sample
+        else None,
     )
 
     # Save all scores so you can inspect the distribution later.
@@ -643,8 +746,14 @@ def select_images(
     with scores_csv.open("w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["source", "score", "mean_conf", "low_conf_frac"])
-        for path, pred in sorted(scored, key=lambda t: -t[1].score):
-            w.writerow([path, f"{pred.score:.5f}", f"{pred.mean_conf:.4f}", f"{pred.low_conf_frac:.4f}"])
+        for path, score, *confidence in sorted(scored, key=lambda t: -t[1]):
+            mean_conf, low_conf_frac = confidence if confidence else (None, None)
+            w.writerow([
+                path,
+                f"{score:.5f}",
+                f"{mean_conf:.4f}" if mean_conf is not None else "",
+                f"{low_conf_frac:.4f}" if low_conf_frac is not None else "",
+            ])
     return new_rows
 
 

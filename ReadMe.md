@@ -33,6 +33,11 @@ python code/al.py init --model runs/semantic/train/weights/best.pt \
 #    (--strategy mixed = 75% most uncertain + 25% random; --sample 2000 to score a subset)
 python code/al.py select --n 20
 
+#    Or scan every `_bottom.csv` in the NAS folder and rank matching images.
+#    Source images are found in the sibling `images/raw_clean` folder.
+python code/al.py select --n 20 --strategy bottom-jump \
+    --bottom-lines ../../../../../mnt/BSP_NAS2_work/Acoustics_output_data/SLU_Sailor1/2025/lumen-18/boundary_lines/ --bottom-jump-threshold 5
+
 # 3. Annotate. Remote:
 python code/al.py serve
 #    Laptop (separate terminal):
@@ -62,6 +67,15 @@ python code/al.py pool --add data/new_images   # phase 1: add new candidate imag
 round), **3 pre-annotate** (are the queued predictions from the current model?), **4 annotate**
 (done / to go), and **5 retrain** (new or edited labels the current model has not been trained on).
 It also flags a training run that was started but never finished.
+
+The `bottom-jump` strategy scans all `*_bottom.csv` files in `--bottom-lines`, without using the
+workspace's configured or previously added image pool. It finds each matching image in the sibling
+`images/raw_clean` directory: `SLUAquaSailor...-0_bottom.csv` maps to
+`SLUAquaSailor...-0_raw_clean.png`. It reads the tab- or comma-separated `bottom_range_m` column,
+ranks by the largest absolute change between adjacent samples (missing ranges are treated as 100 m),
+and queues up to `--n` images with a jump at least `--bottom-jump-threshold` (default 5 m). Selected
+images are copied into the local workspace queue for annotation. Invalid line files, missing images,
+and jumps below the threshold are skipped.
 
 Annotation tips: "Fill below" (`D`) fills everything under a polyline you click (good for seafloor), and
 "Fill above" (`U`) does the same upwards (good for surface turbidity). "Only paint over" protects other classes while you paint.
