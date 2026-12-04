@@ -35,7 +35,7 @@ python code/al.py select --n 20
 
 #    Or scan every `_bottom.csv` in the NAS folder and rank matching images.
 #    Source images are found in the sibling `images/raw_clean` folder.
-python code/al.py select --n 20 --strategy bottom-jump \
+python code/al.py select --n 5 --strategy bottom-jump \
     --bottom-lines ../../../../../mnt/BSP_NAS2_work/Acoustics_output_data/SLU_Sailor1/2025/lumen-18/boundary_lines/ --bottom-jump-threshold 5
 
 # 3. Annotate. Remote:
