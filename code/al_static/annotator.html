@@ -47,6 +47,9 @@
     </div>
     <div class="group" id="classes"></div>
     <div class="group">
+      <button id="eraser" title="Eraser (E): tools paint background. Use 'Only paint over' to erase a single class">Eraser</button>
+    </div>
+    <div class="group">
       Size <input type="range" id="brush" min="1" max="150" value="15"><span id="brushVal">15</span>
     </div>
     <div class="group">
@@ -57,6 +60,11 @@
       Opacity <input type="range" id="alpha" min="0" max="100" value="45">
       <button id="toggleMask" class="active" title="Toggle mask (M)">Mask</button>
       <button id="toggleConf" title="Toggle low-confidence heatmap (C)">Low conf</button>
+    </div>
+    <div class="group">
+      <button id="toggleLines" class="active" title="Toggle surface / seafloor extent lines (T)">Lines</button>
+      Surface <select id="surfEdge" title="Which edge of the surface mask to trace per ping"><option value="max">deepest</option><option value="min">shallowest</option></select>
+      Seafloor <select id="botEdge" title="Which edge of the seafloor mask to trace per ping"><option value="min">shallowest</option><option value="max">deepest</option></select>
     </div>
     <div class="group">
       <button id="undo" title="Undo (Ctrl+Z)">Undo</button>
@@ -99,12 +107,14 @@
         <tr><td><kbd>Enter</kbd> / <kbd>Esc</kbd> / <kbd>Backspace</kbd></td><td>apply / cancel / remove last polyline point</td></tr>
         <tr><td><kbd>[</kbd> <kbd>]</kbd></td><td>brush size</td></tr>
         <tr><td><kbd>+</kbd> <kbd>-</kbd> <kbd>←↑↓→</kbd></td><td>zoom / pan</td></tr>
-        <tr><td><kbd>M</kbd> <kbd>C</kbd> <kbd>F</kbd></td><td>toggle mask, toggle low-confidence, fit to view</td></tr>
+        <tr><td><kbd>E</kbd></td><td>eraser on/off (paints background; combine with "Only paint over" to erase one class)</td></tr>
+        <tr><td><kbd>M</kbd> <kbd>C</kbd> <kbd>T</kbd> <kbd>F</kbd></td><td>toggle mask, low-confidence, extent lines, fit to view</td></tr>
         <tr><td><kbd>Ctrl+Z</kbd> <kbd>Ctrl+Shift+Z</kbd></td><td>undo / redo</td></tr>
         <tr><td><kbd>S</kbd> <kbd>Shift+S</kbd></td><td>save / save &amp; next</td></tr>
         <tr><td><kbd>N</kbd> <kbd>P</kbd></td><td>next / previous image</td></tr>
         <tr><td><kbd>X</kbd> <kbd>R</kbd></td><td>skip image / reset to model prediction</td></tr>
       </table>
+      <p>Extent lines: per ping (column), the cyan line traces the surface mask and the orange/yellow line the seafloor mask (edge selectable in the toolbar). Isolated stray pixels show up as spikes.</p>
       <p>"Fill below" is handy for seafloor: click along the seafloor line from left to right and press Enter. The line is extended to the image edges.</p>
     </div>
     <div id="toast"></div>
@@ -131,6 +141,9 @@ const S = {
   undo: [], redo: [], dirty: false,
   drag: null, path: [], poly: [], mouse: null, space: false,
   colors: {},
+  erasing: false, prevCls: 0,
+  showLines: true, surfId: null, botId: null, surfEdge: "max", botEdge: "min",
+  lineSurf: null, lineBot: null, linesDirty: null,   // linesDirty: [x0, x1) column range or null
 };
 const IGN = 255;
 const MAX_UNDO = 25;
@@ -153,6 +166,9 @@ async function init() {
     cdiv.appendChild(b);
     const o = document.createElement("option"); o.value = c.id; o.textContent = c.name; tsel.appendChild(o);
   });
+  const findCls = (re) => S.meta.classes.find((c) => re.test(c.name))?.id ?? null;
+  S.surfId = findCls(/surface/i);
+  S.botId = findCls(/seafloor|bottom|seabed/i);
   setClass(S.meta.classes[0].id);
   setTool("brush");
   document.querySelectorAll("#tools button").forEach((b) => (b.onclick = () => setTool(b.dataset.tool)));
@@ -166,6 +182,10 @@ async function init() {
   $("#alpha").oninput = (e) => { S.alpha = e.target.value / 100; draw(); };
   $("#toggleMask").onclick = () => toggleMask();
   $("#toggleConf").onclick = () => toggleConf();
+  $("#toggleLines").onclick = () => toggleLines();
+  $("#eraser").onclick = () => toggleEraser();
+  $("#surfEdge").onchange = (e) => { S.surfEdge = e.target.value; markLines(0, S.W); draw(); };
+  $("#botEdge").onchange = (e) => { S.botEdge = e.target.value; markLines(0, S.W); draw(); };
   $("#undo").onclick = undo; $("#redo").onclick = redo;
   $("#resetPred").onclick = () => resetToPrediction();
   $("#save").onclick = () => save(false);
@@ -262,6 +282,51 @@ function refreshOverlay(x0, y0, x1, y1) {
     if (c) { d[j] = c[0]; d[j + 1] = c[1]; d[j + 2] = c[2]; d[j + 3] = 255; } else d[j + 3] = 0;
   }
   S.overlay.getContext("2d").putImageData(S.ovData, 0, 0, x0, y0, x1 - x0, y1 - y0);
+  markLines(x0, x1);
+}
+
+// ---------------------------------------------------------------- extent lines
+// Per column: the shallowest ("min") or deepest ("max") row of a class, or -1 if absent.
+function markLines(x0, x1) {
+  const d = S.linesDirty;
+  S.linesDirty = d ? [Math.min(d[0], x0), Math.max(d[1], x1)] : [x0, x1];
+}
+function columnEdge(out, cls, edge, x0, x1) {
+  const m = S.mask, W = S.W, H = S.H;
+  for (let x = x0; x < x1; x++) {
+    let v = -1;
+    if (cls != null) {
+      if (edge === "min") { for (let y = 0; y < H; y++) if (m[y * W + x] === cls) { v = y; break; } }
+      else { for (let y = H - 1; y >= 0; y--) if (m[y * W + x] === cls) { v = y; break; } }
+    }
+    out[x] = v;
+  }
+}
+function updateLines() {
+  if (!S.mask) return;
+  if (!S.lineSurf || S.lineSurf.length !== S.W) {
+    S.lineSurf = new Int32Array(S.W); S.lineBot = new Int32Array(S.W); S.linesDirty = [0, S.W];
+  }
+  if (!S.linesDirty) return;
+  const [x0, x1] = S.linesDirty; S.linesDirty = null;
+  columnEdge(S.lineSurf, S.surfId, S.surfEdge, x0, x1);
+  columnEdge(S.lineBot, S.botId, S.botEdge, x0, x1);
+}
+function strokeLine(arr, color) {
+  // y + 0.5 / y + 1 so the line sits on the pixel edge that faces away from the mask body
+  const off = (arr === S.lineSurf ? S.surfEdge : S.botEdge) === "max" ? 1 : 0;
+  vctx.beginPath();
+  let pen = false;
+  const xs = Math.max(0, Math.floor(-S.ox / S.scale)), xe = Math.min(S.W, Math.ceil((view.clientWidth - S.ox) / S.scale) + 1);
+  for (let x = xs; x < xe; x++) {
+    const y = arr[x];
+    if (y < 0) { pen = false; continue; }
+    const [sa, sy] = toScreen(x, y + off), [sb] = toScreen(x + 1, y + off);
+    if (pen) vctx.lineTo(sa, sy); else vctx.moveTo(sa, sy);
+    vctx.lineTo(sb, sy); pen = true;
+  }
+  vctx.lineWidth = 3.5; vctx.strokeStyle = "rgba(0,0,0,0.85)"; vctx.stroke();
+  vctx.lineWidth = 1.5; vctx.strokeStyle = color; vctx.stroke();
 }
 let drawPending = false;
 function draw() {
@@ -281,7 +346,12 @@ function drawNow() {
   vctx.globalAlpha = 1;
   // tool previews in screen space
   vctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  const col = S.cls === IGN ? "rgb(255,0,255)" : (S.colors[S.cls] ? `rgb(${S.colors[S.cls]})` : "#ddd");
+  if (S.showLines) {
+    updateLines();
+    if (S.surfId != null) strokeLine(S.lineSurf, "#00e5ff");
+    if (S.botId != null) strokeLine(S.lineBot, "#ffd400");
+  }
+  const col = S.erasing ? "#fff" : S.cls === IGN ? "rgb(255,0,255)" : (S.colors[S.cls] ? `rgb(${S.colors[S.cls]})` : "#ddd");
   vctx.strokeStyle = col; vctx.lineWidth = 1.5;
   if (S.tool === "lasso" && S.path.length) {
     vctx.beginPath(); S.path.forEach(([x, y], k) => { const [sx, sy] = toScreen(x, y); k ? vctx.lineTo(sx, sy) : vctx.moveTo(sx, sy); });
@@ -295,7 +365,9 @@ function drawNow() {
   }
   if (S.tool === "brush" && S.mouse) {
     const [sx, sy] = toScreen(S.mouse[0], S.mouse[1]);
+    if (S.erasing) vctx.setLineDash([4, 3]);
     vctx.beginPath(); vctx.arc(sx, sy, Math.max(1, S.brush * S.scale), 0, Math.PI * 2); vctx.stroke();
+    vctx.setLineDash([]);
   }
 }
 function resize() {
@@ -465,6 +537,8 @@ function setupKeys() {
       case "]": return setBrush(Math.min(150, Math.round(S.brush * 1.25 + 1)));
       case "m": return toggleMask();
       case "c": return toggleConf();
+      case "t": return toggleLines();
+      case "e": return toggleEraser();
       case "f": return fit();
       case "+": case "=": { const r = stage.getBoundingClientRect(); return zoomAt(r.width / 2, r.height / 2, 1.25); }
       case "-": case "_": { const r = stage.getBoundingClientRect(); return zoomAt(r.width / 2, r.height / 2, 0.8); }
@@ -496,10 +570,21 @@ function setTool(t) {
   draw();
 }
 function setClass(c) {
-  S.cls = c;
+  S.cls = c; S.erasing = false;
+  $("#eraser").classList.remove("active");
   document.querySelectorAll("#classes button").forEach((b) => b.classList.toggle("active", +b.dataset.cls === c));
   draw();
 }
+function toggleEraser() {
+  if (S.erasing) return setClass(S.prevCls);
+  S.prevCls = S.cls; S.cls = S.meta.background_id ?? 0; S.erasing = true;
+  $("#eraser").classList.add("active");
+  document.querySelectorAll("#classes button").forEach((b) => b.classList.remove("active"));
+  const tgt = S.target < 0 ? "all classes" : $("#target").selectedOptions[0].textContent;
+  toast(`Eraser: removes ${tgt} → background`);
+  draw();
+}
+function toggleLines() { S.showLines = !S.showLines; $("#toggleLines").classList.toggle("active", S.showLines); draw(); }
 function setBrush(v) { S.brush = v; $("#brush").value = v; $("#brushVal").textContent = v; draw(); }
 function toggleMask() { S.showMask = !S.showMask; $("#toggleMask").classList.toggle("active", S.showMask); draw(); }
 function toggleConf() {
